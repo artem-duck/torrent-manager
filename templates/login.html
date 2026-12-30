@@ -1,13 +1,23 @@
-{% extends "base.html" %}
+{% extends 'base.html' %}
+{% block title %}Вход{% endblock %}
 {% block content %}
-<div class="card narrow">
-  <h1>Вход</h1>
-  <form method="post">
-    <label>Логин</label>
-    <input type="text" name="username" required>
-    <label>Пароль</label>
-    <input type="password" name="password" required>
-    <button type="submit">Войти</button>
+<section class="auth-card" aria-labelledby="login-title">
+  <div class="auth-brand"><span class="brand-mark" aria-hidden="true">↓</span><span>Torrent <strong>Manager</strong></span></div>
+  <h1 id="login-title">Вход в систему</h1>
+  <p>Войдите, чтобы управлять своими задачами.</p>
+  <form class="auth-form" method="post">
+    <div class="field">
+      <label for="username">Логин</label>
+      <input id="username" type="text" name="username" autocomplete="username" required autofocus>
+    </div>
+    <div class="field">
+      <label for="password">Пароль</label>
+      <div class="password-field">
+        <input id="password" type="password" name="password" autocomplete="current-password" required>
+        <button class="password-toggle" type="button" aria-controls="password" aria-label="Показать пароль" data-password-toggle>Показать</button>
+      </div>
+    </div>
+    <button class="button primary" type="submit">Войти</button>
   </form>
-</div>
+</section>
 {% endblock %}

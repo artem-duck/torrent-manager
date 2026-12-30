@@ -3,27 +3,45 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{ title or "Torrent Manager" }}</title>
+  <meta name="theme-color" content="#101722">
+  <title>{% block title %}Управление{% endblock %} · Torrent Manager</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand">Torrent Manager</div>
-    {% if session.get("logged_in") %}
-    <nav>
-      <a href="{{ url_for('jobs') }}">Задачи</a>
-      <a href="{{ url_for('settings') }}">Настройки</a>
-      <a href="{{ url_for('logs') }}">Логи</a>
-      <a href="{{ url_for('logout') }}">Выход</a>
+<body class="{{ 'app-layout' if session.get('logged_in') else 'auth-layout' }}">
+  {% if session.get('logged_in') %}
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('jobs') }}" aria-label="Torrent Manager, задачи">
+      <span class="brand-mark" aria-hidden="true">↓</span>
+      <span>Torrent <strong>Manager</strong></span>
+    </a>
+    <nav class="navigation" aria-label="Основное меню">
+      <a class="nav-link {{ 'active' if request.endpoint == 'jobs' else '' }}" href="{{ url_for('jobs') }}" {% if request.endpoint == 'jobs' %}aria-current="page"{% endif %}>
+        <span class="nav-icon" aria-hidden="true">▤</span><span>Задачи</span>
+      </a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'logs' else '' }}" href="{{ url_for('logs') }}" {% if request.endpoint == 'logs' %}aria-current="page"{% endif %}>
+        <span class="nav-icon" aria-hidden="true">☷</span><span>Журнал</span>
+      </a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'settings' else '' }}" href="{{ url_for('settings') }}" {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>
+        <span class="nav-icon" aria-hidden="true">⚙</span><span>Настройки</span>
+      </a>
     </nav>
-    {% endif %}
-  </header>
-  <main class="container">
+    <a class="nav-link logout-link" href="{{ url_for('logout') }}">
+      <span class="nav-icon" aria-hidden="true">↪</span><span>Выйти</span>
+    </a>
+  </aside>
+  {% endif %}
+  <main class="{{ 'workspace' if session.get('logged_in') else 'auth-workspace' }}" id="main-content">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}
+        <div class="flash-list">
         {% for category, message in messages %}
-          <div class="msg {{ category }}">{{ message }}</div>
+          <div class="flash {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">
+            <span class="flash-icon" aria-hidden="true">{{ '!' if category == 'error' else '✓' }}</span>
+            <span>{{ message }}</span>
+          </div>
         {% endfor %}
+        </div>
       {% endif %}
     {% endwith %}
     {% block content %}{% endblock %}

@@ -2,19 +2,28 @@ services:
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
     container_name: flaresolverr
+    profiles: ["browser"]
     restart: unless-stopped
     shm_size: "1gb"
-    cpus: "1.0"
-    mem_limit: 1536m
+    cpus: "${FLARESOLVERR_CPU_LIMIT:-2.0}"
+    mem_limit: "${FLARESOLVERR_MEMORY_LIMIT:-2g}"
+    # Setting both limits to the same value prevents container swap I/O.
+    memswap_limit: "${FLARESOLVERR_MEMORY_LIMIT:-2g}"
+    pids_limit: 512
     ports:
       - "8191:8191"
     environment:
       - LOG_LEVEL=error
       - HEADLESS=true
-      - BROWSER_TIMEOUT=90000
       - TZ=${APP_TIMEZONE:-Europe/Moscow}
     tmpfs:
       - /tmp:size=512M,mode=1777
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8191/health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 120s
     logging:
       driver: json-file
       options:
@@ -38,5 +47,3 @@ services:
       options:
         max-size: "10m"
         max-file: "2"
-    depends_on:
-      - flaresolverr

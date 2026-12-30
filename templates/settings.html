@@ -1,40 +1,110 @@
-{% extends "base.html" %}
-{% block content %}
-<div class="card">
-  <h1>Настройки</h1>
-  <form method="post">
-    <h3>RuTracker</h3>
-    <label>Логин</label>
-    <input type="text" name="rutracker_user" value="{{ settings.rutracker_user }}" required>
-    <label>Пароль</label>
-    <input type="password" name="rutracker_pass" value="{{ settings.rutracker_pass }}" required>
+{% extends 'base.html' %}
+{% block title %}Настройки{% endblock %}
 
-    <h3>qBittorrent</h3>
-    <label>QB_HOST</label>
-    <input type="text" name="qb_host" value="{{ settings.qb_host }}" required>
-    <label>Логин</label>
-    <input type="text" name="qb_user" value="{{ settings.qb_user }}" required>
-    <label>Пароль</label>
-    <input type="password" name="qb_pass" value="{{ settings.qb_pass }}" required>
-
-    <h3>Telegram</h3>
-    <p class="muted">Создайте бота через <a href="https://t.me/BotFather" target="_blank">@BotFather</a>, вставьте токен ниже, сохраните и отправьте боту <code>/start</code>.</p>
-    <label>Токен бота</label>
-    <input type="text" name="telegram_bot_token" value="{{ settings.telegram_bot_token or '' }}" placeholder="123456789:AA...">
-    <label><input type="checkbox" name="telegram_enabled" {% if settings.telegram_enabled %}checked{% endif %}> Включить уведомления в Telegram</label>
-    <p class="muted">Подключено чатов: {{ telegram_subscribers }}. В боте команда /settings: ошибки, замена, добавление и <b>скачивание 100%</b>.</p>
-
-    <h3>Планировщик</h3>
-    <label>Интервал (мин)</label>
-    <input type="number" name="global_check_interval_min" min="1" value="{{ settings.global_check_interval_min }}" required>
-
-    <button type="submit">Сохранить</button>
-  </form>
-
-  <div class="actions">
-    <form method="post" action="{{ url_for('test_rutracker') }}"><button type="submit">Проверить RuTracker</button></form>
-    <form method="post" action="{{ url_for('test_qb') }}"><button type="submit">Проверить qBittorrent</button></form>
-    <form method="post" action="{{ url_for('test_telegram') }}"><button type="submit">Проверить Telegram</button></form>
+{% macro password_field(id, name, label, value, required=false, placeholder='') %}
+<div class="field">
+  <label for="{{ id }}">{{ label }}</label>
+  <div class="password-field">
+    <input id="{{ id }}" type="password" name="{{ name }}" value="{{ value or '' }}" placeholder="{{ placeholder }}" autocomplete="off" {% if required %}required{% endif %}>
+    <button class="password-toggle" type="button" aria-controls="{{ id }}" aria-label="Показать значение" data-password-toggle>Показать</button>
   </div>
 </div>
+{% endmacro %}
+
+{% block content %}
+<header class="page-header">
+  <div>
+    <h1>Настройки</h1>
+    <p>Подключения к сервисам, уведомления и расписание.</p>
+  </div>
+</header>
+
+<form id="settings-form" method="post">
+  <div class="settings-grid">
+    <section class="panel settings-card" aria-labelledby="rutracker-title">
+      <div class="settings-heading">
+        <span class="service-icon rt-icon" aria-hidden="true">RT</span>
+        <div><h2 id="rutracker-title">RuTracker</h2><p>{{ 'Публичная Atom-лента обновлений' if rutracker_source == 'atom' else 'Учётная запись для получения обновлений' }}</p></div>
+      </div>
+      <div class="settings-fields">
+        {% if rutracker_source == 'atom' %}
+        <div class="field">
+          <label for="atom-feed-url">Основная лента</label>
+          <input id="atom-feed-url" type="text" value="{{ atom_feed_url }}" readonly>
+          <span class="field-help">Torrent Manager ищет тему в ленте и передаёт magnet-ссылку в qBittorrent. Вход в аккаунт для этого режима не требуется.</span>
+        </div>
+        <p class="field-help">При необходимости укажите ID конкретного раздела Atom в настройках задачи.</p>
+        {% else %}
+        <div class="field">
+          <label for="rutracker-user">Логин</label>
+          <input id="rutracker-user" type="text" name="rutracker_user" value="{{ settings.rutracker_user }}" required>
+        </div>
+        {{ password_field('rutracker-pass', 'rutracker_pass', 'Пароль', settings.rutracker_pass, true) }}
+        {% endif %}
+      </div>
+      <div class="settings-card-footer"><button class="button secondary" type="submit" form="test-rutracker-form"><span aria-hidden="true">↻</span> {{ 'Проверить Atom' if rutracker_source == 'atom' else 'Проверить RuTracker' }}</button></div>
+    </section>
+
+    <section class="panel settings-card" aria-labelledby="qb-title">
+      <div class="settings-heading">
+        <span class="service-icon qb-icon" aria-hidden="true">qb</span>
+        <div><h2 id="qb-title">qBittorrent</h2><p>Подключение к торрент-клиенту</p></div>
+      </div>
+      <div class="settings-fields">
+        <div class="field">
+          <label for="qb-host">Адрес Web UI (QB_HOST)</label>
+          <input id="qb-host" type="text" name="qb_host" value="{{ settings.qb_host }}" placeholder="http://192.168.1.10:8080" required>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="qb-user">Логин</label>
+            <input id="qb-user" type="text" name="qb_user" value="{{ settings.qb_user }}" required>
+          </div>
+          {{ password_field('qb-pass', 'qb_pass', 'Пароль', settings.qb_pass, true) }}
+        </div>
+      </div>
+      <div class="settings-card-footer"><button class="button secondary" type="submit" form="test-qb-form"><span aria-hidden="true">↻</span> Проверить qBittorrent</button></div>
+    </section>
+
+    <section class="panel settings-card" aria-labelledby="telegram-title">
+      <div class="settings-heading">
+        <span class="service-icon telegram-icon" aria-hidden="true">➤</span>
+        <div><h2 id="telegram-title">Telegram</h2><p>Уведомления о задачах и загрузках</p></div>
+      </div>
+      <div class="settings-fields">
+        {{ password_field('telegram-token', 'telegram_bot_token', 'Токен бота', settings.telegram_bot_token, false, '123456789:AA…') }}
+        <p class="field-help">Создайте бота через <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a>, сохраните токен и отправьте боту <code>/start</code>.</p>
+        <label class="switch-row" for="telegram-enabled">
+          <span><strong>Уведомления</strong><small>Подключено чатов: {{ telegram_subscribers }}</small></span>
+          <input class="switch" id="telegram-enabled" type="checkbox" name="telegram_enabled" role="switch" {% if settings.telegram_enabled %}checked{% endif %}>
+        </label>
+        <p class="field-help">Выберите нужные события командой <code>/settings</code> в боте.</p>
+      </div>
+      <div class="settings-card-footer"><button class="button secondary" type="submit" form="test-telegram-form"><span aria-hidden="true">↻</span> Проверить Telegram</button></div>
+    </section>
+
+    <section class="panel settings-card" aria-labelledby="schedule-title">
+      <div class="settings-heading">
+        <span class="service-icon schedule-icon" aria-hidden="true">◷</span>
+        <div><h2 id="schedule-title">Планировщик</h2><p>Частота автоматических проверок</p></div>
+      </div>
+      <div class="settings-fields">
+        <div class="field">
+          <label for="global-interval">Общий интервал, мин.</label>
+          <input class="number-field" id="global-interval" type="number" name="global_check_interval_min" min="1" value="{{ settings.global_check_interval_min }}" required>
+          <span class="field-help">Используется для всех активных задач, у которых не задан собственный интервал.</span>
+        </div>
+      </div>
+      <div class="settings-card-footer"><a class="text-link" href="{{ url_for('jobs') }}">Перейти к задачам →</a></div>
+    </section>
+  </div>
+  <div class="save-bar">
+    <span>Проверка подключения использует сохранённые настройки.</span>
+    <button class="button primary" type="submit">Сохранить настройки</button>
+  </div>
+</form>
+
+<form id="test-rutracker-form" method="post" action="{{ url_for('test_rutracker') }}"></form>
+<form id="test-qb-form" method="post" action="{{ url_for('test_qb') }}"></form>
+<form id="test-telegram-form" method="post" action="{{ url_for('test_telegram') }}"></form>
 {% endblock %}

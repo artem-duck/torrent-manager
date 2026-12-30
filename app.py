@@ -11,16 +11,18 @@ import threading
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, flash, g, redirect, render_template, request, session, url_for
-from qbittorrentapi import Client
+from qbittorrentapi import Client, NotFound404Error
+from packaging.version import Version
 from werkzeug.serving import WSGIRequestHandler
 
 from telegram_bot import TelegramNotifier
+from rutracker_feed import FEED_URL, get_atom_feed, magnet_info_hash, topic_id_from_url
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -35,16 +37,19 @@ APP_TZ = ZoneInfo(APP_TIMEZONE)
 
 RUTRACKER_LOGIN_URL = "https://rutracker.org/forum/login.php"
 RUTRACKER_BASE_URL = "https://rutracker.org"
+RUTRACKER_SOURCE = os.getenv("RUTRACKER_SOURCE", "atom").strip().lower()
+if RUTRACKER_SOURCE not in {"atom", "web"}:
+    raise ValueError("RUTRACKER_SOURCE должен быть atom или web")
 FLARESOLVERR_URL = os.getenv("FLARESOLVERR_URL", "http://flaresolverr:8191")
-FLARESOLVERR_TIMEOUT = int(os.getenv("FLARESOLVERR_TIMEOUT", "90"))
+FLARESOLVERR_TIMEOUT = int(os.getenv("FLARESOLVERR_TIMEOUT", "150"))
 FLARESOLVERR_RETRIES = int(os.getenv("FLARESOLVERR_RETRIES", "2"))
 FLARESOLVERR_STARTUP_TIMEOUT = int(os.getenv("FLARESOLVERR_STARTUP_TIMEOUT", "180"))
-FLARESOLVERR_SESSION = os.getenv("FLARESOLVERR_SESSION", "torrent-manager")
+FLARESOLVERR_FAILURE_COOLDOWN = int(os.getenv("FLARESOLVERR_FAILURE_COOLDOWN", "300"))
 RUTRACKER_STATE_FILE = DATA_DIR / "cookies" / "rutracker_session.json"
 
 _flare_lock = threading.Lock()
+_flare_retry_not_before = 0.0
 _job_lock = threading.Lock()
-_flare_user_agent: str | None = None
 telegram_notifier = TelegramNotifier(DB_PATH, APP_TIMEZONE)
 
 app = Flask(__name__)
@@ -169,6 +174,10 @@ def init_db():
     _ensure_column(cursor, "app_settings", "telegram_enabled", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(cursor, "torrent_jobs", "qb_hash", "TEXT")
     _ensure_column(cursor, "torrent_jobs", "qb_completed_hash", "TEXT")
+    _ensure_column(cursor, "torrent_jobs", "feed_forum_id", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(cursor, "torrent_jobs", "atom_magnet", "TEXT")
+    _ensure_column(cursor, "torrent_jobs", "atom_updated_at", "TEXT")
+    _ensure_column(cursor, "torrent_jobs", "atom_title", "TEXT")
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS telegram_subscribers (
@@ -277,7 +286,7 @@ def _load_rutracker_state() -> dict:
 def _save_rutracker_state(state: dict):
     RUTRACKER_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     cookies = _dedupe_cookies(_normalize_cookies(state.get("cookies")))
-    payload = {"cookies": cookies, "user_agent": state.get("user_agent") or _flare_user_agent}
+    payload = {"cookies": cookies, "user_agent": state.get("user_agent")}
     RUTRACKER_STATE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -299,13 +308,13 @@ def _normalize_cookies(cookies) -> list:
     return []
 
 
+class FlareSolverrError(RuntimeError):
+    pass
+
+
 def _flare_is_ready() -> bool:
     try:
-        resp = requests.post(
-            f"{FLARESOLVERR_URL}/v1",
-            json={"cmd": "sessions.list"},
-            timeout=10,
-        )
+        resp = requests.get(f"{FLARESOLVERR_URL}/health", timeout=10)
         if resp.status_code != 200:
             return False
         data = resp.json()
@@ -315,8 +324,8 @@ def _flare_is_ready() -> bool:
 
 
 def _wait_for_flaresolverr(timeout: int | None = None):
-    deadline = time.time() + (timeout or FLARESOLVERR_STARTUP_TIMEOUT)
-    while time.time() < deadline:
+    deadline = time.monotonic() + (timeout or FLARESOLVERR_STARTUP_TIMEOUT)
+    while time.monotonic() < deadline:
         if _flare_is_ready():
             return
         time.sleep(3)
@@ -327,45 +336,16 @@ def _wait_for_flaresolverr(timeout: int | None = None):
 
 
 def _flare_call(payload: dict) -> dict:
-    global _flare_user_agent
-    http_timeout = min(30, FLARESOLVERR_TIMEOUT + 60) if payload.get("cmd") in {"sessions.list", "sessions.create", "sessions.destroy"} else FLARESOLVERR_TIMEOUT + 60
-    resp = requests.post(f"{FLARESOLVERR_URL}/v1", json=payload, timeout=http_timeout)
+    # maxTimeout only covers the challenge. Browser startup and shutdown also take time.
+    http_timeout = FLARESOLVERR_TIMEOUT + FLARESOLVERR_STARTUP_TIMEOUT + 30
+    resp = requests.post(f"{FLARESOLVERR_URL}/v1", json=payload, timeout=(10, http_timeout))
     if resp.status_code == 500:
-        message = resp.json().get("message", resp.text)
-        if payload.get("cmd") == "sessions.destroy" and "doesn't exist" in message.lower():
-            return {}
-        raise RuntimeError(message)
+        raise FlareSolverrError(resp.json().get("message", resp.text))
     resp.raise_for_status()
     data = resp.json()
     if data.get("status") != "ok":
-        raise RuntimeError(data.get("message", "FlareSolverr вернул ошибку"))
-    if "solution" in data:
-        solution = data["solution"]
-        if solution.get("userAgent"):
-            _flare_user_agent = solution["userAgent"]
-        return solution
-    return data
-
-
-def _flare_session_ids() -> list[str]:
-    data = _flare_call({"cmd": "sessions.list"})
-    return data.get("sessions", [])
-
-
-def _flare_ensure_session_unlocked():
-    if FLARESOLVERR_SESSION not in _flare_session_ids():
-        _flare_call({"cmd": "sessions.create", "session": FLARESOLVERR_SESSION})
-
-
-def _flare_destroy_session():
-    global _flare_user_agent
-    with _flare_lock:
-        try:
-            if FLARESOLVERR_SESSION in _flare_session_ids():
-                _flare_call({"cmd": "sessions.destroy", "session": FLARESOLVERR_SESSION})
-        except Exception:
-            pass
-        _flare_user_agent = None
+        raise FlareSolverrError(data.get("message", "FlareSolverr вернул ошибку"))
+    return data["solution"]
 
 
 def _flare_validate_page(response: str, url: str):
@@ -416,68 +396,59 @@ def _has_rutracker_session(state: dict) -> bool:
     return "bb_session" in names and "cf_clearance" in names
 
 
-def _flare_get(url, cookies=None, destroy_session_on_fail=True):
-    last_err = None
-    for attempt in range(1, FLARESOLVERR_RETRIES + 1):
-        try:
-            _wait_for_flaresolverr(timeout=60)
-            with _flare_lock:
-                _flare_ensure_session_unlocked()
-                payload = {
-                    "cmd": "request.get",
-                    "url": url,
-                    "session": FLARESOLVERR_SESSION,
-                    "maxTimeout": FLARESOLVERR_TIMEOUT * 1000,
-                }
-                normalized = _normalize_cookies(cookies)
-                if normalized:
-                    payload["cookies"] = normalized
+def _flare_request(payload: dict, cookies=None) -> dict:
+    global _flare_retry_not_before
+    # Without a session ID, FlareSolverr manages a temporary browser and quits it
+    # even when the request fails. Cookies are carried over by the caller.
+    payload["maxTimeout"] = FLARESOLVERR_TIMEOUT * 1000
+    normalized = _normalize_cookies(cookies)
+    if normalized:
+        payload["cookies"] = normalized
+
+    with _flare_lock:
+        remaining = _flare_retry_not_before - time.monotonic()
+        if remaining > 0:
+            raise RuntimeError(f"FlareSolverr: пауза после ошибки. Новый запуск браузера возможен через {int(remaining) + 1} сек.")
+
+        _wait_for_flaresolverr()
+        for attempt in range(1, FLARESOLVERR_RETRIES + 1):
+            try:
                 solution = _flare_call(payload)
-            response = solution.get("response", "")
-            _flare_validate_page(response, url)
-            return solution
-        except Exception as err:
-            last_err = err
-            logging.warning("FlareSolverr GET %s attempt %s/%s failed: %s", url, attempt, FLARESOLVERR_RETRIES, err)
-            if destroy_session_on_fail and attempt == FLARESOLVERR_RETRIES:
-                _flare_destroy_session()
-            time.sleep(min(5 * attempt, 20))
-    raise RuntimeError(f"FlareSolverr не смог решить Cloudflare после {FLARESOLVERR_RETRIES} попыток: {last_err}")
+                _flare_validate_page(solution.get("response", ""), payload["url"])
+                return solution
+            except (requests.Timeout, requests.ConnectionError) as err:
+                # The server may still be running the previous browser after a
+                # transport failure. Do not start another browser immediately.
+                _flare_retry_not_before = time.monotonic() + FLARESOLVERR_TIMEOUT + FLARESOLVERR_STARTUP_TIMEOUT
+                raise RuntimeError(f"FlareSolverr: соединение прервано, новые запросы временно приостановлены ({err})") from err
+            except Exception as err:
+                logging.warning("FlareSolverr %s %s attempt %s/%s failed: %s", payload["cmd"], payload["url"], attempt, FLARESOLVERR_RETRIES, err)
+                if isinstance(err, FlareSolverrError) and "timeout after" in str(err).lower():
+                    _flare_retry_not_before = time.monotonic() + FLARESOLVERR_FAILURE_COOLDOWN
+                    path = urlsplit(payload["url"]).path or "/"
+                    raise RuntimeError(
+                        f"FlareSolverr: браузер не завершил запрос {payload['cmd']} {path} за "
+                        f"{FLARESOLVERR_TIMEOUT} сек. Следующий запуск браузера возможен через "
+                        f"{FLARESOLVERR_FAILURE_COOLDOWN} сек. Причина: {err}"
+                    ) from err
+                if attempt == FLARESOLVERR_RETRIES:
+                    raise RuntimeError(f"FlareSolverr не смог решить Cloudflare после {attempt} попыток: {err}") from err
+                time.sleep(min(5 * attempt, 20))
+
+    raise RuntimeError("FlareSolverr: число попыток должно быть положительным")
 
 
-def _flare_post(url, post_data, cookies=None, destroy_session_on_fail=True):
-    last_err = None
-    for attempt in range(1, FLARESOLVERR_RETRIES + 1):
-        try:
-            _wait_for_flaresolverr(timeout=60)
-            with _flare_lock:
-                _flare_ensure_session_unlocked()
-                payload = {
-                    "cmd": "request.post",
-                    "url": url,
-                    "postData": post_data,
-                    "session": FLARESOLVERR_SESSION,
-                    "maxTimeout": FLARESOLVERR_TIMEOUT * 1000,
-                }
-                normalized = _normalize_cookies(cookies)
-                if normalized:
-                    payload["cookies"] = normalized
-                solution = _flare_call(payload)
-            response = solution.get("response", "")
-            _flare_validate_page(response, url)
-            return solution
-        except Exception as err:
-            last_err = err
-            logging.warning("FlareSolverr POST %s attempt %s/%s failed: %s", url, attempt, FLARESOLVERR_RETRIES, err)
-            if destroy_session_on_fail and attempt == FLARESOLVERR_RETRIES:
-                _flare_destroy_session()
-            time.sleep(min(5 * attempt, 20))
-    raise RuntimeError(f"FlareSolverr не смог решить Cloudflare после {FLARESOLVERR_RETRIES} попыток: {last_err}")
+def _flare_get(url, cookies=None):
+    return _flare_request({"cmd": "request.get", "url": url}, cookies)
+
+
+def _flare_post(url, post_data, cookies=None):
+    return _flare_request({"cmd": "request.post", "url": url, "postData": post_data}, cookies)
 
 
 def _requests_with_rutracker_state(url: str, state: dict) -> requests.Response:
     session = requests.Session()
-    user_agent = state.get("user_agent") or _flare_user_agent
+    user_agent = state.get("user_agent")
     if user_agent:
         session.headers["User-Agent"] = user_agent
     for cookie in _normalize_cookies(state.get("cookies")):
@@ -497,17 +468,18 @@ def _is_torrent_bytes(data: bytes) -> bool:
 
 
 def rutracker_login(user: str, password: str):
-    solution = _flare_get(RUTRACKER_BASE_URL, destroy_session_on_fail=False)
+    solution = _flare_get(RUTRACKER_BASE_URL)
     cookies = solution.get("cookies", [])
+    user_agent = solution.get("userAgent")
 
     if "logout" not in solution.get("response", "").lower():
         post_data = f"login_username={user}&login_password={password}&login=%D0%92%D1%85%D0%BE%D0%B4"
-        solution = _flare_post(RUTRACKER_LOGIN_URL, post_data, cookies=cookies, destroy_session_on_fail=False)
+        solution = _flare_post(RUTRACKER_LOGIN_URL, post_data, cookies=cookies)
         cookies = solution.get("cookies", cookies)
         if "logout" not in solution.get("response", "").lower():
             raise RuntimeError("Логин RuTracker не подтверждён")
 
-    _save_rutracker_state({"cookies": cookies, "user_agent": solution.get("userAgent") or _flare_user_agent})
+    _save_rutracker_state({"cookies": cookies, "user_agent": solution.get("userAgent") or user_agent})
 
 
 def ensure_rutracker_session(settings):
@@ -537,7 +509,7 @@ def get_rutracker_content(url: str, state: dict) -> str:
     except requests.RequestException as err:
         logging.info("Direct RuTracker request failed, using FlareSolverr for %s: %s", url, err)
 
-    solution = _flare_get(url)
+    solution = _flare_get(url, cookies=state.get("cookies"))
     cookies = solution.get("cookies") or state.get("cookies")
     _save_rutracker_state({"cookies": cookies, "user_agent": solution.get("userAgent") or state.get("user_agent")})
     return solution.get("response", "")
@@ -552,7 +524,7 @@ def download_rutracker_file(url: str, state: dict) -> bytes:
     except requests.RequestException as err:
         logging.info("Direct torrent download failed for %s: %s", url, err)
 
-    solution = _flare_get(url)
+    solution = _flare_get(url, cookies=state.get("cookies"))
     cookies = solution.get("cookies") or state.get("cookies")
     _save_rutracker_state({"cookies": cookies, "user_agent": solution.get("userAgent") or state.get("user_agent")})
 
@@ -868,6 +840,115 @@ def wait_for_qb_torrent(qb, name_part: str, timeout_sec: int = 20):
     return None
 
 
+def _qb_torrent_by_hash(qb, info_hash: str):
+    torrents = qb.torrents_info(torrent_hashes=info_hash)
+    return next((torrent for torrent in torrents if torrent.hash.lower() == info_hash.lower()), None)
+
+
+def _wait_for_qb_hash(qb, info_hash: str, timeout_sec: int = 20):
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        torrent = _qb_torrent_by_hash(qb, info_hash)
+        if torrent is not None:
+            return torrent
+        time.sleep(1)
+    return None
+
+
+def _qb_has_metadata(qb, info_hash: str) -> bool:
+    try:
+        return bool(qb.torrents_files(torrent_hash=info_hash))
+    except NotFound404Error:
+        return False
+
+
+def _qb_old_torrent(qb, job, new_hash: str):
+    if job["qb_hash"]:
+        if job["qb_hash"].lower() == new_hash:
+            return None
+        return _qb_torrent_by_hash(qb, job["qb_hash"])
+
+    keyword = (job["torrent_name_keyword"] or "").strip().lower()
+    matches = [
+        torrent for torrent in qb.torrents_info()
+        if keyword and keyword in torrent.name.lower() and torrent.hash.lower() != new_hash
+    ]
+    if len(matches) > 1:
+        raise RuntimeError("В qBittorrent найдено несколько подходящих старых торрентов. Уточните ключ поиска задачи.")
+    return matches[0] if matches else None
+
+
+def _qb_wait_for_metadata(qb, info_hash: str, timeout_sec: int = 30) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _qb_has_metadata(qb, info_hash):
+            return True
+        time.sleep(1)
+    return False
+
+
+def _qb_replace_magnet(qb, job, magnet: str, info_hash: str):
+    old = _qb_old_torrent(qb, job, info_hash)
+    new = _qb_torrent_by_hash(qb, info_hash)
+    metadata_stop = old is not None and Version(qb.app_web_api_version()) >= Version("2.8.15")
+
+    if new is None:
+        qb.torrents_add(
+            urls=magnet,
+            save_path=job["save_path"],
+            category=job["category"] or "",
+            is_paused=old is not None and not metadata_stop,
+            is_skip_checking=False,
+            use_auto_torrent_management=False,
+            content_layout="Original",
+            stop_condition="MetadataReceived" if metadata_stop else None,
+        )
+        new = _wait_for_qb_hash(qb, info_hash)
+        if new is None:
+            raise RuntimeError("qBittorrent не подтвердил добавление нового magnet. Старый торрент сохранён.")
+
+    new_path = getattr(new, "save_path", "")
+    if new_path and new_path.rstrip("/\\") != job["save_path"].rstrip("/\\"):
+        raise RuntimeError("Новый торрент уже есть в qBittorrent с другой папкой загрузки. Уточните путь задачи.")
+    if _qb_state_name(new) in {"error", "missingfiles"}:
+        raise RuntimeError("qBittorrent сообщил об ошибке нового торрента. Проверьте его состояние в клиенте.")
+
+    if old is not None:
+        metadata_ready = _qb_has_metadata(qb, info_hash)
+        if not metadata_ready and metadata_stop and not _qb_state_name(new).startswith(("paused", "stopped")):
+            return None, False
+
+        old_was_running = not _qb_state_name(old).startswith(("paused", "stopped"))
+        if not metadata_ready:
+            # Older clients cannot stop automatically after receiving magnet metadata.
+            # Pause the old torrent before starting the new one against the same files.
+            if old_was_running:
+                qb.torrents_pause(torrent_hashes=old.hash)
+            try:
+                qb.torrents_resume(torrent_hashes=info_hash)
+                metadata_ready = _qb_wait_for_metadata(qb, info_hash)
+            finally:
+                if not metadata_ready:
+                    try:
+                        qb.torrents_pause(torrent_hashes=info_hash)
+                    finally:
+                        if old_was_running:
+                            qb.torrents_resume(torrent_hashes=old.hash)
+            if not metadata_ready:
+                return None, False
+
+        qb.torrents_pause(torrent_hashes=info_hash)
+        try:
+            qb.torrents_delete(delete_files=False, torrent_hashes=old.hash)
+        except Exception:
+            if old_was_running:
+                qb.torrents_resume(torrent_hashes=old.hash)
+            raise
+
+    qb.torrents_resume(torrent_hashes=info_hash)
+    return new, old is not None
+
+
 def format_size(num_bytes) -> str:
     try:
         size = float(num_bytes or 0)
@@ -967,17 +1048,84 @@ def run_job(db, job_id: int):
     settings = get_settings(db)
     if job is None:
         raise RuntimeError("Задача не найдена")
-    if not settings["rutracker_user"] or not settings["rutracker_pass"]:
-        raise RuntimeError("Заполните логин/пароль RuTracker в настройках")
     if not settings["qb_host"] or not settings["qb_user"] or not settings["qb_pass"]:
         raise RuntimeError("Заполните настройки qBittorrent")
 
+    if RUTRACKER_SOURCE == "atom":
+        return _run_atom_job(db, job, settings)
+
+    if not settings["rutracker_user"] or not settings["rutracker_pass"]:
+        raise RuntimeError("Заполните логин/пароль RuTracker в настройках")
     torrent_file = DATA_DIR / "torrents" / f"job_{job_id}.torrent"
 
+    return _run_job_body(db, job, settings, job_id, torrent_file)
+
+
+def _record_atom_status(db, job, status: str, message: str, event_type: str = "info"):
+    db.execute(
+        "UPDATE torrent_jobs SET last_checked_at = ?, last_status = ?, last_error = NULL, updated_at = ? WHERE id = ?",
+        (now_iso(), status, now_iso(), job["id"]),
+    )
+    db.commit()
+    log_event(db, "INFO", f"[{job['name']}] {message}", job["id"], event_type=event_type)
+    return status
+
+
+def _run_atom_job(db, job, settings):
+    topic_id = topic_id_from_url(job["rutracker_url"])
+    magnet = job["atom_magnet"]
+    title = job["atom_title"] or ""
+    cached_date = datetime.fromisoformat(job["atom_updated_at"]) if job["atom_updated_at"] else None
+    entry = None
     try:
-        return _run_job_body(db, job, settings, job_id, torrent_file)
-    finally:
-        _flare_destroy_session()
+        snapshot = get_atom_feed(job["feed_forum_id"])
+        entry = snapshot.entries.get(topic_id)
+    except RuntimeError as err:
+        # A previously discovered update can still be applied while the feed is unavailable.
+        if not magnet or magnet_info_hash(magnet) == (job["qb_hash"] or "").lower():
+            raise
+        logging.warning("Atom feed unavailable, continuing pending update for job %s: %s", job["id"], err)
+
+    if entry is not None and (cached_date is None or entry.updated_at >= cached_date):
+        magnet = entry.magnet
+        title = entry.title
+        db.execute(
+            "UPDATE torrent_jobs SET atom_magnet = ?, atom_updated_at = ?, atom_title = ? WHERE id = ?",
+            (magnet, entry.updated_at.isoformat(), title, job["id"]),
+        )
+        db.commit()
+
+    if not magnet:
+        message = (
+            "Тема появилась в Atom-ленте без magnet-ссылки. Ожидается обновление ленты."
+            if entry else "Темы пока нет в текущей Atom-ленте. Ожидается следующая публикация."
+        )
+        return _record_atom_status(db, job, "feed_waiting", message)
+
+    info_hash = magnet_info_hash(magnet)
+    if info_hash == (job["qb_hash"] or "").lower():
+        if entry is None:
+            return _record_atom_status(db, job, "feed_waiting", "Последняя найденная версия уже в qBittorrent. Ожидается обновление в Atom-ленте.")
+        return _record_atom_status(db, job, "unchanged", "Торрент не изменился (Atom)", "unchanged")
+
+    qb = get_qb_client(settings)
+    added, replaced = _qb_replace_magnet(qb, job, magnet, info_hash)
+    if added is None:
+        return _record_atom_status(db, job, "feed_pending", "Новый magnet добавлен. Ожидаются метаданные от qBittorrent.")
+
+    db.execute(
+        """
+        UPDATE torrent_jobs SET last_hash = NULL, last_checked_at = ?, last_status = 'updated',
+            last_error = NULL, updated_at = ?, qb_hash = ?, qb_completed_hash = NULL WHERE id = ?
+        """,
+        (now_iso(), now_iso(), info_hash, job["id"]),
+    )
+    db.commit()
+    suffix = f"\nВерсия в Atom: {title}" if title else ""
+    if replaced:
+        log_event(db, "INFO", f"[{job['name']}] Старый торрент заменён на новую версию из Atom{suffix}", job["id"], event_type="updated")
+    log_event(db, "INFO", f"[{job['name']}] Торрент добавлен в qBittorrent из Atom{suffix}", job["id"], event_type="added")
+    return "updated"
 
 
 def _run_job_body(db, job, settings, job_id: int, torrent_file: Path):
@@ -987,10 +1135,10 @@ def _run_job_body(db, job, settings, job_id: int, torrent_file: Path):
 
     if _is_login_page(page_html):
         logging.info("RuTracker session expired, re-login required")
-        RUTRACKER_STATE_FILE.unlink(missing_ok=True)
         rutracker_login(settings["rutracker_user"], settings["rutracker_pass"])
         state = _load_rutracker_state()
         page_html = get_rutracker_content(job["rutracker_url"], state)
+        state = _load_rutracker_state()
 
     if _is_cloudflare_page(page_html):
         raise RuntimeError("Cloudflare не пройден для страницы раздачи")
@@ -1017,7 +1165,7 @@ def _run_job_body(db, job, settings, job_id: int, torrent_file: Path):
         log_event(db, "INFO", f"[{job['name']}] Торрент не изменился", job_id, event_type="unchanged")
         return "unchanged"
 
-    author_quote = collect_author_update_quote(job["rutracker_url"], page_html, state)
+    author_quote = collect_author_update_quote(job["rutracker_url"], page_html, _load_rutracker_state())
     quote_suffix = f"\n\n{author_quote}" if author_quote else ""
 
     qb = get_qb_client(settings)
@@ -1139,6 +1287,7 @@ def index():
 @login_required
 def settings():
     db = get_db()
+    current_settings = get_settings(db)
     if request.method == "POST":
         db.execute(
             """
@@ -1148,8 +1297,8 @@ def settings():
             WHERE id = 1
             """,
             (
-                request.form.get("rutracker_user", "").strip(),
-                request.form.get("rutracker_pass", "").strip(),
+                request.form.get("rutracker_user", current_settings["rutracker_user"]).strip(),
+                request.form.get("rutracker_pass", current_settings["rutracker_pass"]).strip(),
                 request.form.get("qb_host", "").strip(),
                 request.form.get("qb_user", "").strip(),
                 request.form.get("qb_pass", "").strip(),
@@ -1163,7 +1312,8 @@ def settings():
         flash("Настройки сохранены", "success")
         return redirect(url_for("settings"))
     subscribers = db.execute("SELECT COUNT(*) AS cnt FROM telegram_subscribers").fetchone()["cnt"]
-    return render_template("settings.html", settings=get_settings(db), telegram_subscribers=subscribers)
+    return render_template("settings.html", settings=current_settings, telegram_subscribers=subscribers,
+                           rutracker_source=RUTRACKER_SOURCE, atom_feed_url=FEED_URL.format(forum_id=0))
 
 
 @app.route("/settings/test-rutracker", methods=["POST"])
@@ -1171,15 +1321,21 @@ def settings():
 def test_rutracker():
     db = get_db()
     s = get_settings(db)
+    if not _job_lock.acquire(blocking=False):
+        flash("Уже выполняется другая проверка. Дождитесь завершения.", "error")
+        return redirect(url_for("settings"))
     try:
-        RUTRACKER_STATE_FILE.unlink(missing_ok=True)
-        _flare_destroy_session()
-        rutracker_login(s["rutracker_user"], s["rutracker_pass"])
-        flash("RuTracker: вход успешен", "success")
+        if RUTRACKER_SOURCE == "atom":
+            feed = get_atom_feed(force=True)
+            magnet_count = sum(entry.magnet is not None for entry in feed.entries.values())
+            flash(f"RuTracker Atom: лента доступна, записей {feed.total_entries}, magnet-ссылок {magnet_count}", "success")
+        else:
+            rutracker_login(s["rutracker_user"], s["rutracker_pass"])
+            flash("RuTracker: вход успешен", "success")
     except Exception as err:
         flash(f"RuTracker: ошибка проверки ({err})", "error")
     finally:
-        _flare_destroy_session()
+        _job_lock.release()
     return redirect(url_for("settings"))
 
 
@@ -1213,7 +1369,19 @@ def test_qb():
 def jobs():
     db = get_db()
     jobs_data = db.execute("SELECT * FROM torrent_jobs ORDER BY id DESC").fetchall()
-    return render_template("jobs.html", jobs=jobs_data)
+    global_interval = get_settings(db)["global_check_interval_min"] or 30
+    return render_template("jobs.html", jobs=jobs_data, global_check_interval_min=global_interval,
+                           rutracker_source=RUTRACKER_SOURCE)
+
+
+def _form_feed_forum_id(default=None):
+    value = request.form.get("feed_forum_id")
+    if value is None:
+        return default
+    forum_id = int(value.strip() or 0)
+    if forum_id < 0:
+        raise ValueError("ID раздела Atom должен быть неотрицательным числом")
+    return forum_id
 
 
 @app.route("/jobs", methods=["POST"])
@@ -1221,21 +1389,25 @@ def jobs():
 def create_job():
     db = get_db()
     try:
+        topic_url = request.form.get("rutracker_url", "").strip()
+        if RUTRACKER_SOURCE == "atom":
+            topic_id_from_url(topic_url)
         db.execute(
             """
             INSERT INTO torrent_jobs (
                 name, rutracker_url, save_path, category, torrent_name_keyword, enabled, check_interval_min,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                feed_forum_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request.form.get("name", "").strip(),
-                request.form.get("rutracker_url", "").strip(),
+                topic_url,
                 request.form.get("save_path", "").strip(),
                 request.form.get("category", "").strip(),
                 request.form.get("torrent_name_keyword", "").strip(),
                 1 if request.form.get("enabled") == "on" else 0,
                 int(request.form["check_interval_min"]) if request.form.get("check_interval_min") else None,
+                _form_feed_forum_id(0),
                 now_iso(),
                 now_iso(),
             ),
@@ -1253,26 +1425,38 @@ def create_job():
 @login_required
 def update_job(job_id):
     db = get_db()
-    db.execute(
-        """
-        UPDATE torrent_jobs
-        SET name = ?, rutracker_url = ?, save_path = ?, category = ?, torrent_name_keyword = ?, enabled = ?, check_interval_min = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (
-            request.form.get("name", "").strip(),
-            request.form.get("rutracker_url", "").strip(),
-            request.form.get("save_path", "").strip(),
-            request.form.get("category", "").strip(),
-            request.form.get("torrent_name_keyword", "").strip(),
-            1 if request.form.get("enabled") == "on" else 0,
-            int(request.form["check_interval_min"]) if request.form.get("check_interval_min") else None,
-            now_iso(),
-            job_id,
-        ),
-    )
-    db.commit()
-    flash("Задача обновлена", "success")
+    try:
+        topic_url = request.form.get("rutracker_url", "").strip()
+        if RUTRACKER_SOURCE == "atom":
+            topic_id_from_url(topic_url)
+        db.execute(
+            """
+            UPDATE torrent_jobs
+            SET name = ?, rutracker_url = ?, save_path = ?, category = ?, torrent_name_keyword = ?, enabled = ?,
+                check_interval_min = ?, feed_forum_id = COALESCE(?, feed_forum_id), updated_at = ?,
+                atom_magnet = CASE WHEN rutracker_url = ? THEN atom_magnet ELSE NULL END,
+                atom_updated_at = CASE WHEN rutracker_url = ? THEN atom_updated_at ELSE NULL END,
+                atom_title = CASE WHEN rutracker_url = ? THEN atom_title ELSE NULL END
+            WHERE id = ?
+            """,
+            (
+                request.form.get("name", "").strip(),
+                topic_url,
+                request.form.get("save_path", "").strip(),
+                request.form.get("category", "").strip(),
+                request.form.get("torrent_name_keyword", "").strip(),
+                1 if request.form.get("enabled") == "on" else 0,
+                int(request.form["check_interval_min"]) if request.form.get("check_interval_min") else None,
+                _form_feed_forum_id(),
+                now_iso(), topic_url, topic_url, topic_url, job_id,
+            ),
+        )
+        db.commit()
+        flash("Задача обновлена", "success")
+    except sqlite3.IntegrityError:
+        flash("Такая ссылка уже есть в списке", "error")
+    except ValueError as err:
+        flash(f"Ошибка обновления: {err}", "error")
     return redirect(url_for("jobs"))
 
 

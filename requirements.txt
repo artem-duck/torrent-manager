@@ -2,3 +2,4 @@ requests
 qbittorrent-api
 Flask
 APScheduler
+packaging

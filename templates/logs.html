@@ -1,28 +1,53 @@
-{% extends "base.html" %}
+{% extends 'base.html' %}
+{% block title %}Журнал{% endblock %}
 {% block content %}
-<div class="card">
-  <h1>Логи</h1>
-  <table>
-    <thead>
-      <tr>
-        <th>Время</th>
-        <th>Уровень</th>
-        <th>Задача</th>
-        <th>Сообщение</th>
-      </tr>
-    </thead>
+{% set level_labels = {'INFO': 'Информация', 'ERROR': 'Ошибка', 'WARNING': 'Предупреждение', 'WARN': 'Предупреждение'} %}
+<header class="page-header">
+  <div>
+    <h1>Журнал событий</h1>
+    <p>Результаты проверок и история работы задач.</p>
+  </div>
+  <a class="button secondary" href="{{ url_for('logs') }}"><span aria-hidden="true">↻</span> Обновить</a>
+</header>
+
+<section class="panel logs-panel" aria-labelledby="log-list-title" data-filter-list>
+  <div class="panel-header list-header">
+    <div>
+      <h2 id="log-list-title">Последние события</h2>
+      <span class="muted" data-filter-count aria-live="polite">Показано {{ logs|length }} из {{ logs|length }}</span>
+    </div>
+    {% if logs %}
+    <div class="filter-controls">
+      <label class="visually-hidden" for="log-search">Поиск по журналу</label>
+      <div class="search-field"><span aria-hidden="true">⌕</span><input id="log-search" type="search" placeholder="Поиск по журналу" data-filter-query></div>
+      <label class="visually-hidden" for="log-filter">Уровень события</label>
+      <select id="log-filter" data-filter-select>
+        <option value="">Все уровни</option>
+        <option value="info">Информация</option>
+        <option value="warning">Предупреждения</option>
+        <option value="error">Ошибки</option>
+      </select>
+    </div>
+    {% endif %}
+  </div>
+  {% if logs %}
+  <table class="log-table">
+    <thead><tr><th scope="col">Время</th><th scope="col">Уровень</th><th scope="col">Задача</th><th scope="col">Сообщение</th></tr></thead>
     <tbody>
       {% for item in logs %}
-      <tr>
-        <td>{{ item.created_at | localtime }}</td>
-        <td>{{ item.level }}</td>
-        <td>{{ item.job_name or "—" }}</td>
-        <td>{{ item.message }}</td>
+      {% set level = item.level|upper %}
+      <tr data-filter-item data-filter-status="{{ 'warning' if level == 'WARN' else level|lower }}">
+        <td class="log-time" data-label="Время">{{ item.created_at|localtime }}</td>
+        <td data-label="Уровень"><span class="badge {{ 'badge-error' if level == 'ERROR' else 'badge-warning' if level in ['WARN', 'WARNING'] else 'badge-info' }}">{{ level_labels.get(level, item.level) }}</span></td>
+        <td class="log-job" data-label="Задача">{{ item.job_name or '—' }}</td>
+        <td class="log-message" data-label="Сообщение">{{ item.message }}</td>
       </tr>
-      {% else %}
-      <tr><td colspan="4">Логов пока нет</td></tr>
       {% endfor %}
     </tbody>
   </table>
-</div>
+  <div class="empty-state" data-filter-empty hidden><strong>События не найдены</strong><p>Попробуйте изменить поиск или уровень.</p></div>
+  {% else %}
+    <div class="empty-state"><strong>Журнал пока пуст</strong><p>Здесь появятся результаты первых проверок.</p></div>
+  {% endif %}
+</section>
 {% endblock %}
